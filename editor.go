@@ -1,0 +1,577 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+type mode int
+
+const (
+	modeCommand mode = iota
+	modeInput
+)
+
+type inputKind int
+
+const (
+	inputAppend inputKind = iota
+	inputInsert
+	inputChange
+)
+
+type Editor struct {
+	lines    []string
+	dot      int // 1-based; 0 means empty buffer
+	filename string
+	dirty    bool
+	mode     mode
+
+	// input mode state
+	inputKind    inputKind
+	inputTarget  int      // line address where input applies
+	changeEnd    int      // for change: end of range to replace
+	pendingInput []string // collected lines
+
+	// quit guard
+	quitWarned bool
+	lastErr    string
+}
+
+func NewEditor() *Editor {
+	return &Editor{mode: modeCommand}
+}
+
+func (e *Editor) Load(name string) error {
+	b, err := os.ReadFile(name)
+	if err != nil {
+		return err
+	}
+	text := string(b)
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	text = strings.TrimSuffix(text, "\n")
+	if text == "" {
+		e.lines = nil
+		e.dot = 0
+	} else {
+		e.lines = strings.Split(text, "\n")
+		e.dot = len(e.lines)
+	}
+	e.filename = name
+	e.dirty = false
+	e.quitWarned = false
+	return nil
+}
+
+func (e *Editor) writeFile(name string) (string, error) {
+	if name == "" {
+		name = e.filename
+	}
+	if name == "" {
+		return "", fmt.Errorf("no current filename")
+	}
+	data := ""
+	if len(e.lines) > 0 {
+		data = strings.Join(e.lines, "\n") + "\n"
+	}
+	if err := os.WriteFile(name, []byte(data), 0644); err != nil {
+		return "", err
+	}
+	e.filename = name
+	e.dirty = false
+	e.quitWarned = false
+	return fmt.Sprintf("%dL written to %s", len(e.lines), e.filename), nil
+}
+
+func (e *Editor) endInput() {
+	switch e.inputKind {
+	case inputAppend:
+		e.insertAt(e.inputTarget, e.pendingInput)
+	case inputInsert:
+		e.insertAt(e.inputTarget-1, e.pendingInput)
+	case inputChange:
+		// delete range then insert at start-1
+		start := e.inputTarget
+		end := e.changeEnd
+		if len(e.lines) > 0 {
+			e.deleteRange(start, end)
+			e.insertAt(start-1, e.pendingInput)
+		} else {
+			e.insertAt(0, e.pendingInput)
+		}
+	}
+	e.pendingInput = nil
+	e.mode = modeCommand
+}
+
+func (e *Editor) inputLine(line string) {
+	e.pendingInput = append(e.pendingInput, line)
+}
+
+func (e *Editor) insertAt(after int, lines []string) {
+	if len(lines) == 0 {
+		return
+	}
+	if after < 0 {
+		after = 0
+	}
+	if after > len(e.lines) {
+		after = len(e.lines)
+	}
+	newLines := make([]string, 0, len(e.lines)+len(lines))
+	newLines = append(newLines, e.lines[:after]...)
+	newLines = append(newLines, lines...)
+	newLines = append(newLines, e.lines[after:]...)
+	e.lines = newLines
+	e.dot = after + len(lines)
+	e.dirty = true
+	e.quitWarned = false
+}
+
+func (e *Editor) deleteRange(start, end int) {
+	if len(e.lines) == 0 || start < 1 || end < start || end > len(e.lines) {
+		return
+	}
+	newLines := make([]string, 0, len(e.lines)-(end-start+1))
+	newLines = append(newLines, e.lines[:start-1]...)
+	newLines = append(newLines, e.lines[end:]...)
+	e.lines = newLines
+	e.dirty = true
+	e.quitWarned = false
+	if len(e.lines) == 0 {
+		e.dot = 0
+	} else if start <= len(e.lines) {
+		e.dot = start
+	} else {
+		e.dot = len(e.lines)
+	}
+}
+
+func (e *Editor) lineCount() int { return len(e.lines) }
+
+func (e *Editor) inRange(n int) bool { return n >= 1 && n <= len(e.lines) }
+
+func (e *Editor) Exec(line string) (quit bool, msg string, err error) {
+	e.lastErr = ""
+
+	// empty line: print next line (classic ed nicety)
+	if strings.TrimSpace(line) == "" {
+		if !e.inRange(e.dot + 1) {
+			return false, "", fmt.Errorf("invalid address")
+		}
+		e.dot++
+		return false, e.lines[e.dot-1], nil
+	}
+
+	// help
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "help" {
+		return false, helpText(), nil
+	}
+
+	addr, rest, err := e.parseAddressRange(line)
+	if err != nil {
+		return false, "", err
+	}
+	rest = strings.TrimSpace(rest)
+	if rest == "" {
+		// bare address -> print addressed line
+		if addr.start < 0 {
+			return false, "", fmt.Errorf("unknown command")
+		}
+		if !e.inRange(addr.end) {
+			return false, "", fmt.Errorf("invalid address")
+		}
+		e.dot = addr.end
+		return false, e.lines[e.dot-1], nil
+	}
+
+	cmd := rest[0]
+	arg := strings.TrimSpace(rest[1:])
+
+	switch cmd {
+	case 'p':
+		return e.cmdPrint(addr, arg, false)
+	case 'n':
+		return e.cmdPrint(addr, arg, true)
+	case 'd':
+		return e.cmdDelete(addr, arg)
+	case 'a':
+		return e.cmdInput(addr, arg, inputAppend)
+	case 'i':
+		return e.cmdInput(addr, arg, inputInsert)
+	case 'c':
+		return e.cmdInput(addr, arg, inputChange)
+	case 'w':
+		return e.cmdWrite(addr, arg, false)
+	case 'q':
+		return e.cmdQuit(arg, false)
+	case 'Q':
+		return e.cmdQuit(arg, true)
+	case 'e':
+		return e.cmdEdit(arg)
+	case '=':
+		return e.cmdLineNum(addr)
+	case 'h':
+		return e.cmdHelp()
+	case 's':
+		return e.cmdSubst(addr, rest) // pass rest to preserve delimiter/spacing
+	default:
+		// handle wq
+		if strings.HasPrefix(rest, "wq") {
+			return e.cmdWrite(addr, strings.TrimSpace(rest[2:]), true)
+		}
+		return false, "", fmt.Errorf("unknown command")
+	}
+}
+
+type addrRange struct {
+	start    int
+	end      int
+	explicit bool // whether an address was provided
+}
+
+func (e *Editor) defaultRange(cmd rune) addrRange {
+	// sensible defaults
+	switch cmd {
+	case 'w', 'W':
+		return addrRange{start: 1, end: e.lineCount(), explicit: false}
+	default:
+		d := e.dot
+		if d == 0 {
+			d = 0
+		}
+		return addrRange{start: d, end: d, explicit: false}
+	}
+}
+
+func (e *Editor) normalizeRange(a addrRange, allowZero bool) (addrRange, error) {
+	if a.start < 0 || a.end < 0 {
+		return a, fmt.Errorf("invalid address")
+	}
+	if e.lineCount() == 0 {
+		if allowZero && a.start == 0 && a.end == 0 {
+			return a, nil
+		}
+		return a, fmt.Errorf("invalid address")
+	}
+	if a.start < 1 || a.end > e.lineCount() || a.start > a.end {
+		return a, fmt.Errorf("invalid address")
+	}
+	return a, nil
+}
+
+func (e *Editor) cmdPrint(a addrRange, arg string, numbered bool) (bool, string, error) {
+	if arg != "" {
+		return false, "", fmt.Errorf("unexpected address")
+	}
+	if !a.explicit {
+		a = addrRange{start: e.dot, end: e.dot, explicit: true}
+	}
+	var err error
+	a, err = e.normalizeRange(a, false)
+	if err != nil {
+		return false, "", err
+	}
+	var b strings.Builder
+	for i := a.start; i <= a.end; i++ {
+		if numbered {
+			b.WriteString(styleLineNum.Render(fmt.Sprintf("%d\t", i)))
+		}
+		b.WriteString(e.lines[i-1])
+		if i < a.end {
+			b.WriteString("\n")
+		}
+	}
+	e.dot = a.end
+	return false, b.String(), nil
+}
+
+func (e *Editor) cmdDelete(a addrRange, arg string) (bool, string, error) {
+	if arg != "" {
+		return false, "", fmt.Errorf("unexpected address")
+	}
+	if !a.explicit {
+		a = addrRange{start: e.dot, end: e.dot, explicit: true}
+	}
+	var err error
+	a, err = e.normalizeRange(a, false)
+	if err != nil {
+		return false, "", err
+	}
+	e.deleteRange(a.start, a.end)
+	return false, "", nil
+}
+
+func (e *Editor) cmdInput(a addrRange, arg string, kind inputKind) (bool, string, error) {
+	if arg != "" {
+		return false, "", fmt.Errorf("unexpected address")
+	}
+	if !a.explicit {
+		a = addrRange{start: e.dot, end: e.dot, explicit: true}
+	}
+
+	if e.lineCount() == 0 {
+		// empty buffer: allow append/insert/change at 0
+		a.start, a.end = 0, 0
+	} else {
+		// allow 0a to append at top
+		if kind == inputAppend && a.explicit && a.start == 0 && a.end == 0 {
+			// ok
+		} else {
+			var err error
+			a, err = e.normalizeRange(a, false)
+			if err != nil {
+				return false, "", err
+			}
+		}
+	}
+
+	e.mode = modeInput
+	e.inputKind = kind
+	switch kind {
+	case inputAppend:
+		e.inputTarget = a.end
+		e.changeEnd = a.end
+	case inputInsert:
+		// insert before a.end; on empty buffer insert at 0
+		e.inputTarget = a.end
+		e.changeEnd = a.end
+	case inputChange:
+		e.inputTarget = a.start
+		e.changeEnd = a.end
+	}
+	e.pendingInput = nil
+	return false, "", nil
+}
+
+func (e *Editor) cmdWrite(a addrRange, arg string, andQuit bool) (bool, string, error) {
+	name := strings.TrimSpace(arg)
+	if name == "" {
+		name = e.filename
+	}
+	// write respects explicit range; default whole file
+	if !a.explicit {
+		a = addrRange{start: 1, end: e.lineCount(), explicit: true}
+	}
+	if e.lineCount() == 0 {
+		a.start, a.end = 0, 0
+	} else {
+		var err error
+		a, err = e.normalizeRange(a, false)
+		if err != nil {
+			return false, "", err
+		}
+	}
+	if name == "" {
+		return false, "", fmt.Errorf("no current filename")
+	}
+	// if writing a range different from whole file, only write that range
+	var data string
+	if e.lineCount() == 0 {
+		data = ""
+	} else if a.start == 1 && a.end == e.lineCount() {
+		data = strings.Join(e.lines, "\n") + "\n"
+	} else if a.start == 0 && a.end == 0 {
+		data = ""
+	} else {
+		data = strings.Join(e.lines[a.start-1:a.end], "\n") + "\n"
+	}
+	if err := os.WriteFile(name, []byte(data), 0644); err != nil {
+		return false, "", err
+	}
+	// only mark clean if we wrote the whole buffer to the current filename
+	if (a.start == 1 && a.end == e.lineCount()) || e.lineCount() == 0 {
+		if name == e.filename || e.filename == "" {
+			e.filename = name
+			e.dirty = false
+			e.quitWarned = false
+		}
+	}
+	msg := styleInfo.Render(fmt.Sprintf("%dL written to %s", countLines(data), name))
+	if andQuit {
+		return true, msg, nil
+	}
+	return false, msg, nil
+}
+
+func countLines(data string) int {
+	if data == "" {
+		return 0
+	}
+	return strings.Count(data, "\n")
+}
+
+func (e *Editor) cmdQuit(arg string, force bool) (bool, string, error) {
+	if arg != "" {
+		return false, "", fmt.Errorf("unexpected address")
+	}
+	if !force && e.dirty && !e.quitWarned {
+		e.quitWarned = true
+		e.lastErr = "buffer has unsaved changes (use q again or Q to force)"
+		return false, "", fmt.Errorf("warning: buffer modified")
+	}
+	return true, "", nil
+}
+
+func (e *Editor) cmdEdit(arg string) (bool, string, error) {
+	name := strings.TrimSpace(arg)
+	if name == "" {
+		name = e.filename
+	}
+	if name == "" {
+		return false, "", fmt.Errorf("no current filename")
+	}
+	if e.dirty && !e.quitWarned {
+		e.quitWarned = true
+		e.lastErr = "buffer has unsaved changes (use e again or Q/q! equivalent not supported; use Q then e)"
+		return false, "", fmt.Errorf("warning: buffer modified")
+	}
+	// reset warning on confirmed edit
+	e.quitWarned = false
+	if err := e.Load(name); err != nil {
+		// like ed: set filename, error
+		e.filename = name
+		e.lines = nil
+		e.dot = 0
+		e.dirty = false
+		return false, "", err
+	}
+	return false, styleInfo.Render(fmt.Sprintf("%dL read from %s", len(e.lines), e.filename)), nil
+}
+
+func (e *Editor) cmdLineNum(a addrRange) (bool, string, error) {
+	addr := e.dot
+	if a.explicit {
+		addr = a.end
+	}
+	if addr < 0 || addr > e.lineCount() {
+		return false, "", fmt.Errorf("invalid address")
+	}
+	return false, styleInfo.Render(strconv.Itoa(addr)), nil
+}
+
+func (e *Editor) cmdHelp() (bool, string, error) {
+	if e.lastErr == "" {
+		return false, styleHint.Render("no recent error"), nil
+	}
+	return false, styleHint.Render(e.lastErr), nil
+}
+
+func (e *Editor) cmdSubst(a addrRange, rest string) (bool, string, error) {
+	// rest starts with 's'
+	if !a.explicit {
+		a = addrRange{start: e.dot, end: e.dot, explicit: true}
+	}
+	var err error
+	a, err = e.normalizeRange(a, false)
+	if err != nil {
+		return false, "", err
+	}
+	// parse s/pat/repl/flags
+	if len(rest) < 2 {
+		return false, "", fmt.Errorf("invalid substitution")
+	}
+	delim := rest[1]
+	// split by delim, respecting that it's simple (no escapes except delim)
+	parts := splitSubst(rest[2:], delim)
+	if len(parts) < 2 {
+		return false, "", fmt.Errorf("invalid substitution")
+	}
+	pat := parts[0]
+	repl := parts[1]
+	flags := ""
+	if len(parts) >= 3 {
+		flags = parts[2]
+	}
+	global := strings.Contains(flags, "g")
+	if pat == "" {
+		return false, "", fmt.Errorf("no previous pattern")
+	}
+	re, err := regexp.Compile(pat)
+	if err != nil {
+		e.lastErr = err.Error()
+		return false, "", fmt.Errorf("invalid pattern")
+	}
+	changed := 0
+	for i := a.start - 1; i <= a.end-1; i++ {
+		line := e.lines[i]
+		var newline string
+		if global {
+			newline = re.ReplaceAllString(line, repl)
+		} else {
+			loc := re.FindStringIndex(line)
+			if loc == nil {
+				continue
+			}
+			newline = line[:loc[0]] + re.ReplaceAllString(line[loc[0]:loc[1]], repl) + line[loc[1]:]
+		}
+		if newline != line {
+			e.lines[i] = newline
+			changed++
+			e.dot = i + 1
+		}
+	}
+	if changed == 0 {
+		return false, "", fmt.Errorf("no match")
+	}
+	e.dirty = true
+	e.quitWarned = false
+	return false, e.lines[e.dot-1], nil
+}
+
+func splitSubst(s string, delim byte) []string {
+	var parts []string
+	var cur strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == delim {
+			parts = append(parts, cur.String())
+			cur.Reset()
+			if len(parts) == 2 {
+				// rest is flags
+				parts = append(parts, s[i+1:])
+				return parts
+			}
+			continue
+		}
+		// allow escaping delim
+		if s[i] == '\\' && i+1 < len(s) && s[i+1] == delim {
+			cur.WriteByte(delim)
+			i++
+			continue
+		}
+		cur.WriteByte(s[i])
+	}
+	parts = append(parts, cur.String())
+	return parts
+}
+
+func helpText() string {
+	var b strings.Builder
+	b.WriteString(styleHelpTitle.Render("edc - tiny ed clone") + "\n")
+	b.WriteString(styleHint.Render("Addresses: n  .  $  %  ,  a,b   (default: current line)") + "\n\n")
+	cmds := []struct{ cmd, desc string }{
+		{"<addr>p", "print lines"},
+		{"<addr>n", "print lines with numbers"},
+		{"<addr>a", "enter input mode: append after addressed line"},
+		{"<addr>i", "enter input mode: insert before addressed line"},
+		{"<addr>c", "enter input mode: change addressed lines"},
+		{"<addr>d", "delete lines"},
+		{"<addr>s/old/new/[g]", "substitute (regexp) on addressed lines"},
+		{"e <file>", "edit/load file"},
+		{"w [file]", "write buffer (or range) to file"},
+		{"wq [file]", "write and quit"},
+		{"q / Q", "quit (Q forces; q warns on unsaved changes)"},
+		{"=", "show current line number"},
+		{"h", "show last error detail"},
+		{"help", "show this help"},
+	}
+	for _, c := range cmds {
+		b.WriteString("  " + styleHelpCmd.Render(fmt.Sprintf("%-22s", c.cmd)) + c.desc + "\n")
+	}
+	b.WriteString("\n" + styleHint.Render("Modes: command prompt ':' (cyan)  |  input prompt '>' (magenta). End input with a line containing only '.'"))
+	return b.String()
+}
