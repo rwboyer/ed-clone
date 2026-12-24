@@ -90,7 +90,8 @@ In input mode (pink `> ` prompt), finish entering lines with a line containing o
 #### Input mode (`a`, `i`, `c`)
 
 - `(*Editor).cmdInput(a addrRange, arg string, kind inputKind) (bool, string, error)` — Validates the target address (allowing `0` on an empty buffer or `0a` at top of buffer) and transitions into `modeInput`, recording `inputKind`, `inputTarget`, and `changeEnd`.
-- `(*Editor).pendingLineNumber() int` — Computes the 1-based buffer line number that the most recently appended line in `e.pendingInput` will receive when committed (used for `-seq` in `-punch` mode).
+- `(*Editor).nextInputLineNumber() int` — Computes the 1-based buffer line number the next line entered in input mode will receive once committed (used to display live `-seq` numbers in TTY `-punch` mode).
+- `(*Editor).pendingLineNumber() int` — Computes the 1-based buffer line number that the most recently appended line in `e.pendingInput` will receive when committed (`nextInputLineNumber() - 1`).
 - `(*Editor).inputLine(line string) string` — Appends `line` to `e.pendingInput`. When `e.punchStyle != cardOff`, immediately returns a rendered punched card for `line` using `e.punchStyle`.
 - `(*Editor).endInput()` — Commits `e.pendingInput` according to `inputKind` (append after target, insert before target, or delete `inputTarget..changeEnd` then insert for change), clears `pendingInput`, and returns to `modeCommand`.
 
@@ -138,6 +139,17 @@ In input mode (pink `> ` prompt), finish entering lines with a line containing o
 - `renderGraphicCard(numbered int, showNumber bool, columns []rune) string` — Renders the 86-column UTF-8 rounded-box card frame with ruler ticks, row-label gutter, translated text, and 12 punch rows using yellow `▪` and dim blue `▫`.
 - `renderCard(line string, numbered int, showNumber, seq bool, style cardStyle) string` — Prepares the 80-column rune buffer (truncating data to 72 columns and filling columns 73–80 with `cardSequence(numbered)` when `seq` is true) and dispatches to `renderGraphicCard` or `renderASCIICard`.
 - `cardHelp(cardOn bool, cardS, punchS cardStyle, seq bool) string` — Generates the in-editor help section explaining active `-card`/`-punch`/`-seq` settings, layout, glyph legends, and EBCDIC/Hollerith punch rules.
+
+### `punch.go` — Live TTY keypunch input
+
+- `punchGeometry(style cardStyle) (totalLines, textRow int)` — Returns the total row count and 0-based text row offset for ASCII (14 lines, row 1) or graphic (17 lines, row 3) cards without a `line N` header.
+- `writePunchCard(out io.Writer, buf []rune, lineNum int, seq bool, style cardStyle, redraw bool) error` — Renders the card for `buf` with `\x1b[K` line clears (moving back up when `redraw` is true) and parks the cursor on the text row at column `5 + len(buf)`.
+- `finishPunchCard(out io.Writer, style cardStyle) error` — Leaves the finished card on screen by moving from the text row down past the bottom border.
+- `clearPunchCard(out io.Writer, style cardStyle) error` — Moves back to the top of the temporary card and clears it with `\x1b[J`.
+- `consumeEscape(r *bufio.Reader) error` — Consumes ANSI CSI (`ESC [ ...`) and SS3 (`ESC O .`) sequences such as arrow keys so they do not punch stray characters onto the card.
+- `readRuneFromReader(r *bufio.Reader) (rune, error)` — Reads one UTF-8 rune from the shared `bufio.Reader`.
+- `readPunchLine(r *bufio.Reader, out io.Writer, lineNum int, seq bool, style cardStyle) (string, bool, error)` — Reads one line keystroke by keystroke, updating the rendered card live, capping input at 80 columns (72 with `-seq`), unpunching on Backspace, ignoring escape sequences, and clearing the temporary card on `.`, Ctrl-D (empty line), or Ctrl-C (`errPunchInterrupt`).
+- `readPunchLineTTY(r *bufio.Reader, out io.Writer, lineNum int, seq bool, style cardStyle) (string, bool, error)` — Switches `os.Stdin` into raw mode via `github.com/charmbracelet/x/term` for one live-punched line and restores terminal state on return.
 
 ### `style.go` — IBM 3279 Lip Gloss styles
 

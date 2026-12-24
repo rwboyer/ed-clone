@@ -290,7 +290,7 @@ func TestPunchModeWithSequenceAndHelp(t *testing.T) {
 	}
 	for _, want := range []string{
 		"Punch mode: -punch=ascii.",
-		"-punch (ascii) or -punch=graphic: print a card immediately after each line entered via a/i/c",
+		"-punch (ascii) or -punch=graphic: live keypunch card per keystroke on a TTY (per-line when piped) in a/i/c",
 	} {
 		if !strings.Contains(msg, want) {
 			t.Fatalf("help missing %q", want)

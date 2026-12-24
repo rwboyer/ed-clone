@@ -2,12 +2,16 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/charmbracelet/x/term"
 )
 
 type teletypeWriter struct {
@@ -81,7 +85,7 @@ func main() {
 	cardFlag := &cardStyleFlag{name: "card"}
 	punchFlag := &cardStyleFlag{name: "punch"}
 	flag.Var(cardFlag, "card", "card display for printed lines: -card (ascii grid) or -card=graphic (UTF-8 slot grid)")
-	flag.Var(punchFlag, "punch", "punch mode for entered lines: -punch (ascii grid) or -punch=graphic; prints a card immediately after each line entered")
+	flag.Var(punchFlag, "punch", "punch mode for entered lines: -punch (ascii grid) or -punch=graphic; live keypunch per keystroke on a TTY")
 	seq := flag.Bool("seq", false, "put IBM 360 sequence numbers in card columns 73-80 (line x 10)")
 	flag.Usage = func() {
 		fmt.Fprintf(flag.CommandLine.Output(), "Usage: %s [options] [file]\n", os.Args[0])
@@ -117,18 +121,45 @@ func main() {
 		}
 	}
 
-	scanner := bufio.NewScanner(os.Stdin)
-	// allow reasonably long lines
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	reader := bufio.NewReader(os.Stdin)
+	isTTY := term.IsTerminal(os.Stdin.Fd())
 
 	for {
+		if ed.mode == modeInput && ed.punchStyle != cardOff && isTTY {
+			line, eof, err := readPunchLineTTY(reader, os.Stdout, ed.nextInputLineNumber(), ed.cardSeq, ed.punchStyle)
+			if errors.Is(err, errPunchInterrupt) {
+				ed.pendingInput = nil
+				ed.mode = modeCommand
+				continue
+			}
+			if err != nil {
+				fmt.Fprintln(os.Stderr, styleErr.Render("? "+err.Error()))
+				os.Exit(1)
+			}
+			if eof {
+				ed.endInput()
+				continue
+			}
+			if line == "." {
+				ed.endInput()
+				continue
+			}
+			ed.pendingInput = append(ed.pendingInput, line)
+			continue
+		}
+
 		prompt := styleCmdPrompt.Render(": ")
 		if ed.mode == modeInput {
 			prompt = styleInputPrompt.Render("> ")
 		}
 		fmt.Fprint(out, prompt)
 
-		if !scanner.Scan() {
+		line, eof, err := readLine(reader)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, styleErr.Render("? "+err.Error()))
+			os.Exit(1)
+		}
+		if eof {
 			// EOF: in input mode, treat as end of input; in command mode, quit like q
 			if ed.mode == modeInput {
 				ed.endInput()
@@ -137,7 +168,6 @@ func main() {
 			fmt.Fprintln(out)
 			break
 		}
-		line := scanner.Text()
 
 		if ed.mode == modeInput {
 			if line == "." {
@@ -165,9 +195,18 @@ func main() {
 			return
 		}
 	}
+}
 
-	if err := scanner.Err(); err != nil {
-		fmt.Fprintln(os.Stderr, styleErr.Render("? "+err.Error()))
-		os.Exit(1)
+func readLine(r *bufio.Reader) (string, bool, error) {
+	line, err := r.ReadString('\n')
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			if line == "" {
+				return "", true, nil
+			}
+			return strings.TrimRight(line, "\r\n"), false, nil
+		}
+		return "", false, err
 	}
+	return strings.TrimRight(line, "\r\n"), false, nil
 }

@@ -302,7 +302,7 @@ func cardHelp(cardOn bool, cardS, punchS cardStyle, seq bool) string {
 	}
 	rows := []struct{ label, desc string }{
 		{"-card", "-card (ascii) or -card=graphic: card display for printed lines; toggle with 'card'"},
-		{"-punch", "-punch (ascii) or -punch=graphic: print a card immediately after each line entered via a/i/c"},
+		{"-punch", "-punch (ascii) or -punch=graphic: live keypunch card per keystroke on a TTY (per-line when piped) in a/i/c"},
 		{"Layout", "80 columns numbered by tens; translated ASCII line on top, 12 punch rows below"},
 		{"ascii", "O = punched (yellow), . = unpunched (dim blue); blank column has no punches"},
 		{"graphic", cardHoleGlyph + " = punched (yellow), " + cardEmptyGlyph + " = unpunched (dim blue); UTF-8 rounded box with 10-column ticks"},

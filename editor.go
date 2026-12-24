@@ -137,10 +137,10 @@ func (e *Editor) endInput() {
 	e.mode = modeCommand
 }
 
-// pendingLineNumber is the buffer line number the most recently entered line
-// will have once the pending input is committed.
-func (e *Editor) pendingLineNumber() int {
-	n := len(e.pendingInput)
+// nextInputLineNumber is the buffer line number the next line entered in
+// input mode will receive once the pending input is committed.
+func (e *Editor) nextInputLineNumber() int {
+	n := len(e.pendingInput) + 1
 	if e.inputKind == inputAppend {
 		return e.inputTarget + n
 	}
@@ -148,6 +148,12 @@ func (e *Editor) pendingLineNumber() int {
 		return n
 	}
 	return e.inputTarget - 1 + n
+}
+
+// pendingLineNumber is the buffer line number the most recently entered line
+// will have once the pending input is committed.
+func (e *Editor) pendingLineNumber() int {
+	return e.nextInputLineNumber() - 1
 }
 
 func (e *Editor) inputLine(line string) string {
