@@ -8,16 +8,40 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
+type cardStyle int
+
 const (
-	cardWidth     = 80
-	cardSeqWidth  = 8  // IBM 360 sequence number field, columns 73-80
-	cardDataWidth = cardWidth - cardSeqWidth
+	cardOff cardStyle = iota
+	cardASCII
+	cardGraphic
 )
 
+const (
+	cardWidth      = 80
+	cardSeqWidth   = 8 // IBM 360 sequence number field, columns 73-80
+	cardDataWidth  = cardWidth - cardSeqWidth
+	cardGutter     = 2                                            // row-label gutter in graphical cards
+	cardPad        = 1                                            // padding before the right border in graphical cards
+	cardLineWidth  = 1 + cardGutter + 1 + cardWidth + cardPad + 1 // 86 display columns
+	cardHoleGlyph  = "▪"                                          // discrete rectangular punch; █ merges adjacent punches
+	cardEmptyGlyph = "▫"                                          // empty punch slot
+)
+
+func (s cardStyle) String() string {
+	switch s {
+	case cardASCII:
+		return "ascii"
+	case cardGraphic:
+		return "graphic"
+	default:
+		return "off"
+	}
+}
+
 var (
-	styleCardHeader = lipgloss.NewStyle().Foreground(lipgloss.Color("14")).Bold(true) // cyan
-	styleHole       = lipgloss.NewStyle().Foreground(lipgloss.Color("11")).Bold(true) // yellow punch
-	styleCardRow    = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))             // dim unpunched
+	styleCardHeader = lipgloss.NewStyle().Foreground(lipgloss.Color("#F5F5F5")).Bold(true) // 3279 Neutral White
+	styleHole       = lipgloss.NewStyle().Foreground(lipgloss.Color("#FFD700")).Bold(true) // 3279 Yellow punch
+	styleCardRow    = lipgloss.NewStyle().Foreground(lipgloss.Color("#5F87AF"))            // 3279 dim Blue
 	cardRowLabels   = []string{"12", "11", " 0", " 1", " 2", " 3", " 4", " 5", " 6", " 7", " 8", " 9"}
 )
 
@@ -34,7 +58,7 @@ var cp037 = [95]byte{
 	0x79, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, // `abcdefg
 	0x88, 0x89, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, // hijklmno
 	0x97, 0x98, 0x99, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, // pqrstuvw
-	0xa7, 0xa8, 0xa9, 0xc0, 0x4f, 0xd0, 0xa1,       // xyz{|}~
+	0xa7, 0xa8, 0xa9, 0xc0, 0x4f, 0xd0, 0xa1, // xyz{|}~
 }
 
 // asciiToCP037 translates printable ASCII to EBCDIC CP037; anything else becomes '?'.
@@ -125,24 +149,119 @@ func cardSequence(n int) string {
 	return s
 }
 
-// renderCard draws the translated line (and optional sequence number) on top
-// and the 12 ASCII punch rows below it.
-func renderCard(line string, numbered int, showNumber, seq bool) string {
+func cardRuler() string {
+	var b strings.Builder
+	for c := 1; c <= cardWidth; c++ {
+		if c%10 == 0 {
+			b.WriteString(strconv.Itoa(c / 10))
+		} else {
+			b.WriteByte(' ')
+		}
+	}
+	return b.String()
+}
+
+func cardTicks() string {
+	var b strings.Builder
+	for c := 1; c <= cardWidth; c++ {
+		if c%10 == 0 {
+			b.WriteRune('┬')
+		} else {
+			b.WriteRune('─')
+		}
+	}
+	return b.String()
+}
+
+// cardCells groups consecutive punched/unpunched cells to minimize ANSI sequences.
+func cardCells(columns []rune, row int, holeGlyph, emptyGlyph string) string {
+	var b strings.Builder
+	var run []rune
+	hole, empty := []rune(holeGlyph), []rune(emptyGlyph)
+	prev := cardPunched(columns[0], row)
+	flush := func(punched bool) {
+		if len(run) == 0 {
+			return
+		}
+		s := string(run)
+		if punched {
+			b.WriteString(styleHole.Render(s))
+		} else {
+			b.WriteString(styleCardRow.Render(s))
+		}
+		run = run[:0]
+	}
+	for _, r := range columns {
+		punched := cardPunched(r, row)
+		if punched != prev {
+			flush(prev)
+			prev = punched
+		}
+		if punched {
+			run = append(run, hole...)
+		} else {
+			run = append(run, empty...)
+		}
+	}
+	flush(prev)
+	return b.String()
+}
+
+func renderASCIICard(numbered int, showNumber bool, columns []rune) string {
 	var b strings.Builder
 	if showNumber {
 		b.WriteString(styleCardHeader.Render(fmt.Sprintf("line %d", numbered)) + "\n")
 	}
+	b.WriteString(styleCardRow.Render("    "+cardRuler()) + "\n")
+	b.WriteString(styleCardHeader.Render("    "+strings.TrimRight(string(columns), " ")) + "\n")
 
-	var ruler strings.Builder
-	for c := 1; c <= cardWidth; c++ {
-		if c%10 == 0 {
-			ruler.WriteString(strconv.Itoa(c / 10))
-		} else {
-			ruler.WriteByte(' ')
+	for row, label := range cardRowLabels {
+		var cells strings.Builder
+		cells.WriteString(styleCardRow.Render(label + "  "))
+		for _, r := range columns {
+			if cardPunched(r, row) {
+				cells.WriteString(styleHole.Render("O"))
+			} else {
+				cells.WriteString(styleCardRow.Render("."))
+			}
+		}
+		b.WriteString(cells.String())
+		if row < len(cardRowLabels)-1 {
+			b.WriteByte('\n')
 		}
 	}
-	b.WriteString(styleCardRow.Render("    "+ruler.String()) + "\n")
+	return b.String()
+}
 
+func renderGraphicCard(numbered int, showNumber bool, columns []rune) string {
+	var b strings.Builder
+	if showNumber {
+		b.WriteString(styleCardHeader.Render(fmt.Sprintf("line %d", numbered)) + "\n")
+	}
+	dim := styleCardRow.Render
+	pad := strings.Repeat(" ", cardPad)
+	rule := strings.Repeat("─", cardLineWidth-2)
+	b.WriteString(dim("╭"+rule+"╮") + "\n")
+	b.WriteString(dim("│  │"+cardRuler()+pad+"│") + "\n")
+	b.WriteString(dim("│  ├"+cardTicks()+pad+"│") + "\n")
+	b.WriteString(dim("│  │") + styleCardHeader.Render(string(columns)+pad) + dim("│") + "\n")
+
+	for row, label := range cardRowLabels {
+		b.WriteString(dim("│" + label + "│"))
+		b.WriteString(cardCells(columns, row, cardHoleGlyph, cardEmptyGlyph))
+		b.WriteString(dim(pad + "│"))
+		if row < len(cardRowLabels)-1 {
+			b.WriteByte('\n')
+		}
+	}
+	b.WriteByte('\n')
+	b.WriteString(dim("╰" + rule + "╯"))
+	return b.String()
+}
+
+// renderCard draws the translated line (and optional sequence number) on top
+// and the 12 punch rows below it, in either ASCII or UTF-8 graphical style.
+func renderCard(line string, numbered int, showNumber, seq bool, style cardStyle) string {
 	dataWidth := cardWidth
 	if seq {
 		dataWidth = cardDataWidth
@@ -157,40 +276,24 @@ func renderCard(line string, numbered int, showNumber, seq bool) string {
 	if seq {
 		copy(columns[cardDataWidth:], []rune(cardSequence(numbered)))
 	}
-	b.WriteString(styleCardHeader.Render("    " + strings.TrimRight(string(columns), " ")) + "\n")
-
-	for row, label := range cardRowLabels {
-		var cells strings.Builder
-		cells.WriteString(styleCardRow.Render(label + "  "))
-		for _, r := range columns {
-			if cardPunched(r, row) {
-				cells.WriteString(styleHole.Render("O"))
-			} else {
-				cells.WriteByte('.')
-			}
-		}
-		b.WriteString(cells.String())
-		if row < len(cardRowLabels)-1 {
-			b.WriteByte('\n')
-		}
+	if style == cardGraphic {
+		return renderGraphicCard(numbered, showNumber, columns)
 	}
-	return b.String()
+	return renderASCIICard(numbered, showNumber, columns)
 }
 
 // cardHelp explains the 80-column layout and EBCDIC/Hollerith row encoding.
-func cardHelp(enabled, seq, punch bool) string {
+func cardHelp(cardOn bool, cardS, punchS cardStyle, seq bool) string {
 	state := "off"
-	if enabled {
+	if cardOn {
 		state = "on"
 	}
 	var b strings.Builder
 	b.WriteString("\n" + styleHelpTitle.Render("IBM 80-column punched card display (EBCDIC / Hollerith)") + "\n")
-	status := "Card display is " + state + "; type 'card' to toggle."
+	status := "Card display is " + state + " (-card=" + cardS.String() + "); type 'card' to toggle."
+	status += " Punch mode: -punch=" + punchS.String() + "."
 	if seq {
 		status += " Sequence numbers on (columns 73-80)."
-	}
-	if punch {
-		status += " Punch mode on (-punch)."
 	}
 	b.WriteString(styleHint.Render(status) + "\n")
 	dataCols := 80
@@ -198,11 +301,13 @@ func cardHelp(enabled, seq, punch bool) string {
 		dataCols = cardDataWidth
 	}
 	rows := []struct{ label, desc string }{
+		{"-card", "-card (ascii) or -card=graphic: card display for printed lines; toggle with 'card'"},
+		{"-punch", "-punch (ascii) or -punch=graphic: print a card immediately after each line entered via a/i/c"},
 		{"Layout", "80 columns numbered by tens; translated ASCII line on top, 12 punch rows below"},
-		{"O / .", "O = punched (yellow), . = unpunched (dim); blank column has no punches"},
+		{"ascii", "O = punched (yellow), . = unpunched (dim blue); blank column has no punches"},
+		{"graphic", cardHoleGlyph + " = punched (yellow), " + cardEmptyGlyph + " = unpunched (dim blue); UTF-8 rounded box with 10-column ticks"},
 		{"Limits", fmt.Sprintf("non-printable/non-ASCII -> '?'; lines over %d columns truncated; 'n' adds line number", dataCols)},
 		{"Sequence", "with -seq: columns 73-80 hold an 8-digit IBM 360 sequence number (line x 10); data limited to 72 columns"},
-		{"-punch", "punch mode: plain listings; each line entered via a/i/c prints as a punched card immediately"},
 		{"Encoding", "ASCII -> EBCDIC (CP037), then punched with standard IBM Hollerith card code"},
 		{"Zones", "rows 12, 11, 0 are zone punches; 8 and 9 are extra EBCDIC zone punches"},
 		{"Digits", "rows 0-9 are digit punches; '0'-'9' punch their own row"},

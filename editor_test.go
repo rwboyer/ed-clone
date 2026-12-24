@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -185,5 +186,78 @@ func TestRangeAndDefaults(t *testing.T) {
 	}
 	if msg != "c" || ed.dot != 3 {
 		t.Fatalf("msg=%q dot=%d", msg, ed.dot)
+	}
+}
+
+func TestNumberedLineZeroPadding(t *testing.T) {
+	ed := NewEditor()
+	for i := 1; i <= 12; i++ {
+		ed.lines = append(ed.lines, fmt.Sprintf("line %d", i))
+	}
+	_, msg, err := ed.Exec("1,12n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(msg, "\n")
+	if len(lines) != 12 {
+		t.Fatalf("got %d lines, want 12", len(lines))
+	}
+	for i, l := range lines {
+		want := fmt.Sprintf("%02d\tline %d", i+1, i+1)
+		if !strings.HasPrefix(l, want) {
+			t.Errorf("line %d = %q, want prefix %q", i+1, l, want)
+		}
+	}
+}
+
+func TestMoveCommandsJK(t *testing.T) {
+	ed := NewEditor()
+	ed.lines = []string{"a", "b", "c"}
+	ed.dot = 1
+
+	if _, _, err := ed.Exec("j"); err != nil {
+		t.Fatal(err)
+	}
+	if ed.dot != 2 {
+		t.Fatalf("j: dot=%d, want 2", ed.dot)
+	}
+	if _, _, err := ed.Exec("k"); err != nil {
+		t.Fatal(err)
+	}
+	if ed.dot != 1 {
+		t.Fatalf("k: dot=%d, want 1", ed.dot)
+	}
+	ed.dot = 3
+	if _, _, err := ed.Exec("j"); err != nil {
+		t.Fatal(err)
+	}
+	if ed.dot != 3 {
+		t.Fatalf("j at last line: dot=%d, want 3", ed.dot)
+	}
+	ed.dot = 1
+	if _, _, err := ed.Exec("k"); err != nil {
+		t.Fatal(err)
+	}
+	if ed.dot != 1 {
+		t.Fatalf("k at first line: dot=%d, want 1", ed.dot)
+	}
+	ed.dot = 1
+	if _, _, err := ed.Exec("2j"); err != nil {
+		t.Fatal(err)
+	}
+	if ed.dot != 3 {
+		t.Fatalf("2j: dot=%d, want 3", ed.dot)
+	}
+}
+
+func TestHelpMentionsMoveCommands(t *testing.T) {
+	_, msg, err := NewEditor().Exec("help")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"j", "move down one line", "k", "move up one line"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("help missing %q", want)
+		}
 	}
 }

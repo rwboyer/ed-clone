@@ -37,10 +37,11 @@ type Editor struct {
 	pendingInput []string // collected lines
 
 	// display / search state
-	card        bool   // render printed lines as 80-column punched cards
-	cardSeq     bool   // reserve columns 73-80 for IBM 360 sequence numbers
-	punch       bool   // plain listings; print cards for lines entered or changed
-	lastPattern string // last regexp used by /, ?, or s
+	card        bool      // render printed lines as 80-column punched cards
+	cardStyle   cardStyle // ASCII O/. grid or UTF-8 graphical card
+	cardSeq     bool      // reserve columns 73-80 for IBM 360 sequence numbers
+	punchStyle  cardStyle // cardOff disables; otherwise print card for each line entered
+	lastPattern string    // last regexp used by /, ?, or s
 
 	// quit guard / error reporting
 	quitWarned bool
@@ -50,12 +51,23 @@ type Editor struct {
 
 func (e *Editor) formatLine(n int, text string, numbered bool) string {
 	if e.card {
-		return renderCard(text, n, numbered, e.cardSeq)
+		return renderCard(text, n, numbered, e.cardSeq, e.cardStyle)
 	}
 	if numbered {
-		return styleLineNum.Render(fmt.Sprintf("%d\t", n)) + text
+		w := e.lineNumWidth()
+		return styleLineNum.Render(fmt.Sprintf("%0*d", w, n)) + "\t" + text
 	}
 	return text
+}
+
+// lineNumWidth returns the number of digits needed for the total line
+// count, so zero-filled line numbers line up across the file.
+func (e *Editor) lineNumWidth() int {
+	n := e.lineCount()
+	if n < 1 {
+		return 1
+	}
+	return len(strconv.Itoa(n))
 }
 
 func NewEditor() *Editor {
@@ -140,10 +152,10 @@ func (e *Editor) pendingLineNumber() int {
 
 func (e *Editor) inputLine(line string) string {
 	e.pendingInput = append(e.pendingInput, line)
-	if !e.punch {
+	if e.punchStyle == cardOff {
 		return ""
 	}
-	return renderCard(line, e.pendingLineNumber(), false, e.cardSeq)
+	return renderCard(line, e.pendingLineNumber(), false, e.cardSeq, e.punchStyle)
 }
 
 func (e *Editor) insertAt(after int, lines []string) {
@@ -204,10 +216,13 @@ func (e *Editor) Exec(line string) (quit bool, msg string, err error) {
 	// help / card display toggle (whole-word commands)
 	trimmed := strings.TrimSpace(line)
 	if trimmed == "help" {
-		return false, helpText(e.card, e.cardSeq, e.punch), nil
+		return false, helpText(e.card, e.cardStyle, e.punchStyle, e.cardSeq), nil
 	}
 	if trimmed == "card" {
 		e.card = !e.card
+		if e.card && e.cardStyle == cardOff {
+			e.cardStyle = cardASCII
+		}
 		state := "off"
 		if e.card {
 			state = "on"
@@ -250,6 +265,8 @@ func (e *Editor) Exec(line string) (quit bool, msg string, err error) {
 		return e.cmdPrint(addr, arg, true)
 	case 'd':
 		return e.cmdDelete(addr, arg)
+	case 'j', 'k':
+		return e.cmdMove(addr, cmd)
 	case 'a':
 		return e.cmdInput(addr, arg, inputAppend)
 	case 'i':
@@ -333,6 +350,36 @@ func (e *Editor) cmdPrint(a addrRange, arg string, numbered bool) (bool, string,
 	}
 	e.dot = a.end
 	return false, strings.Join(out, "\n"), nil
+}
+
+// cmdMove moves the current line down (j) or up (k) by one, like vim.
+// An explicit address (or range) sets the base line; movement is clamped
+// at the first and last line.
+func (e *Editor) cmdMove(a addrRange, cmd byte) (bool, string, error) {
+	if e.lineCount() == 0 {
+		return false, "", fmt.Errorf("empty buffer")
+	}
+	base := e.dot
+	if a.explicit {
+		base = a.end
+	}
+	if base < 1 {
+		base = 1
+	}
+	target := base
+	if cmd == 'j' {
+		target = base + 1
+		if target > e.lineCount() {
+			target = e.lineCount()
+		}
+	} else {
+		target = base - 1
+		if target < 1 {
+			target = 1
+		}
+	}
+	e.dot = target
+	return false, "", nil
 }
 
 func (e *Editor) cmdDelete(a addrRange, arg string) (bool, string, error) {
@@ -676,7 +723,7 @@ func splitSubst(s string, delim byte) []string {
 	return parts
 }
 
-func helpText(cardMode, seq, punch bool) string {
+func helpText(cardMode bool, cardS, punchS cardStyle, seq bool) string {
 	var b strings.Builder
 	b.WriteString(styleHelpTitle.Render("edc - tiny ed clone") + "\n")
 	b.WriteString(styleHint.Render("Addresses: n  .  $  %  ,  a,b   (default: current line)") + "\n\n")
@@ -687,6 +734,8 @@ func helpText(cardMode, seq, punch bool) string {
 		{"<addr>i", "enter input mode: insert before addressed line"},
 		{"<addr>c", "enter input mode: change addressed lines"},
 		{"<addr>d", "delete lines"},
+		{"j", "move down one line"},
+		{"k", "move up one line"},
 		{"<addr>s/old/new/[g]", "substitute (regexp) on addressed lines"},
 		{"/re/", "search forward from current line (wraps); print match"},
 		{"?re?", "search backward from current line (wraps); print match"},
@@ -704,7 +753,7 @@ func helpText(cardMode, seq, punch bool) string {
 	for _, c := range cmds {
 		b.WriteString("  " + styleHelpCmd.Render(fmt.Sprintf("%-22s", c.cmd)) + c.desc + "\n")
 	}
-	b.WriteString("\n" + styleHint.Render("Modes: command prompt ':' (cyan)  |  input prompt '>' (magenta). End input with a line containing only '.'"))
-	b.WriteString(cardHelp(cardMode, seq, punch))
+	b.WriteString("\n" + styleHint.Render("Modes: command prompt ':' (turquoise)  |  input prompt '>' (pink). End input with a line containing only '.'"))
+	b.WriteString(cardHelp(cardMode, cardS, punchS, seq))
 	return b.String()
 }

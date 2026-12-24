@@ -50,11 +50,45 @@ func (t *teletypeWriter) Write(p []byte) (int, error) {
 	return written, nil
 }
 
+// cardStyleFlag lets -card and -punch work bare (ASCII) or with =graphic.
+// The flags are off unless supplied.
+type cardStyleFlag struct {
+	name  string
+	style cardStyle
+}
+
+func (f *cardStyleFlag) String() string {
+	return f.style.String()
+}
+
+func (f *cardStyleFlag) Set(s string) error {
+	switch s {
+	case "", "true", "ascii":
+		f.style = cardASCII
+	case "graphic":
+		f.style = cardGraphic
+	default:
+		return fmt.Errorf("invalid -%s value %q (want ascii or graphic)", f.name, s)
+	}
+	return nil
+}
+
+func (f *cardStyleFlag) IsBoolFlag() bool { return true }
+
 func main() {
 	baud := flag.Int("baud", 0, "simulate teletype output speed in baud (8N1); 300 = 30 chars/sec, 0 = instant")
 	teletype := flag.Bool("teletype", false, "shorthand for -baud 300")
+	cardFlag := &cardStyleFlag{name: "card"}
+	punchFlag := &cardStyleFlag{name: "punch"}
+	flag.Var(cardFlag, "card", "card display for printed lines: -card (ascii grid) or -card=graphic (UTF-8 slot grid)")
+	flag.Var(punchFlag, "punch", "punch mode for entered lines: -punch (ascii grid) or -punch=graphic; prints a card immediately after each line entered")
 	seq := flag.Bool("seq", false, "put IBM 360 sequence numbers in card columns 73-80 (line x 10)")
-	punch := flag.Bool("punch", false, "punch mode: plain listings, punched card output after entering or changing lines")
+	flag.Usage = func() {
+		fmt.Fprintf(flag.CommandLine.Output(), "Usage: %s [options] [file]\n", os.Args[0])
+		flag.PrintDefaults()
+		fmt.Fprintln(flag.CommandLine.Output(), "\nCard display can also be toggled inside the editor with the 'card' command.")
+		fmt.Fprintf(flag.CommandLine.Output(), "Example: %s -card -punch=graphic -seq\n", os.Args[0])
+	}
 	flag.Parse()
 	if *teletype && *baud == 0 {
 		*baud = 300
@@ -68,8 +102,10 @@ func main() {
 	}
 
 	ed := NewEditor()
+	ed.card = cardFlag.style != cardOff
+	ed.cardStyle = cardFlag.style
 	ed.cardSeq = *seq
-	ed.punch = *punch
+	ed.punchStyle = punchFlag.style
 	if flag.NArg() > 0 {
 		name := flag.Arg(0)
 		if err := ed.Load(name); err != nil {

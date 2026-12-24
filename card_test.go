@@ -93,7 +93,7 @@ func itoa(nums []int) []string {
 }
 
 func TestRenderCardAndFormatLine(t *testing.T) {
-	out := renderCard("A", 3, true, false)
+	out := renderCard("A", 3, true, false, cardASCII)
 	if !strings.Contains(out, "line 3") {
 		t.Fatalf("missing line number:\n%s", out)
 	}
@@ -137,7 +137,7 @@ func TestCardSequence(t *testing.T) {
 }
 
 func TestRenderCardWithSequence(t *testing.T) {
-	out := renderCard(strings.Repeat("X", 80), 1, false, true)
+	out := renderCard(strings.Repeat("X", 80), 1, false, true, cardASCII)
 	lines := strings.Split(out, "\n")
 	if len(lines) != 2+len(cardRowLabels) {
 		t.Fatalf("got %d lines, want %d", len(lines), 2+len(cardRowLabels))
@@ -193,7 +193,7 @@ func TestCardSeqEditorAndHelp(t *testing.T) {
 
 func TestPunchModeInputAndListings(t *testing.T) {
 	e := NewEditor()
-	e.punch = true
+	e.punchStyle = cardASCII
 	e.lines = []string{"first"}
 	e.dot = 1
 
@@ -253,7 +253,7 @@ func TestPunchModeInputAndListings(t *testing.T) {
 
 func TestPunchModeWithSequenceAndHelp(t *testing.T) {
 	e := NewEditor()
-	e.punch = true
+	e.punchStyle = cardASCII
 	e.cardSeq = true
 
 	// Sequence number reflects the line number each entered line will have.
@@ -289,14 +289,171 @@ func TestPunchModeWithSequenceAndHelp(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
-		"Punch mode on (-punch)",
-		"punch mode: plain listings",
-		"each line entered via a/i/c prints as a punched card immediately",
+		"Punch mode: -punch=ascii.",
+		"-punch (ascii) or -punch=graphic: print a card immediately after each line entered via a/i/c",
 	} {
 		if !strings.Contains(msg, want) {
 			t.Fatalf("help missing %q", want)
 		}
 	}
+}
+
+func TestCardStyleFlag(t *testing.T) {
+	for _, flagName := range []string{"card", "punch"} {
+		f := &cardStyleFlag{name: flagName}
+		if !f.IsBoolFlag() || f.String() != "off" {
+			t.Fatalf("initial flag %s: bool=%v style=%s", flagName, f.IsBoolFlag(), f.String())
+		}
+		for _, tc := range []struct {
+			in    string
+			style cardStyle
+			ok    bool
+		}{
+			{"true", cardASCII, true}, // bare -card / -punch
+			{"ascii", cardASCII, true},
+			{"graphic", cardGraphic, true},
+			{"off", cardOff, false},
+			{"false", cardOff, false},
+			{"GRAPHIC", cardOff, false},
+			{"utf8", cardOff, false},
+		} {
+			g := &cardStyleFlag{name: flagName}
+			err := g.Set(tc.in)
+			if (err == nil) != tc.ok || g.style != tc.style {
+				t.Errorf("Set(%q) on -%s=(%v,%v), want (%v,ok=%v)", tc.in, flagName, g.style, err, tc.style, tc.ok)
+			}
+			if err != nil && !strings.Contains(err.Error(), "invalid -"+flagName) {
+				t.Errorf("error %q missing -%s", err, flagName)
+			}
+		}
+	}
+}
+
+func TestRenderGraphicCard(t *testing.T) {
+	out := renderCard("A", 3, true, false, cardGraphic)
+	lines := strings.Split(out, "\n")
+	if len(lines) != 6+len(cardRowLabels) {
+		t.Fatalf("got %d lines, want %d", len(lines), 6+len(cardRowLabels))
+	}
+	if lines[0] != "line 3" {
+		t.Fatalf("header=%q", lines[0])
+	}
+	for i, line := range lines[1:] {
+		plain := stripANSI(line)
+		if len([]rune(plain)) != cardLineWidth {
+			t.Fatalf("card line %d width=%d, want %d: %q", i, len([]rune(plain)), cardLineWidth, plain)
+		}
+	}
+	top := "╭" + strings.Repeat("─", cardLineWidth-2) + "╮"
+	bottom := "╰" + strings.Repeat("─", cardLineWidth-2) + "╯"
+	if stripANSI(lines[1]) != top || stripANSI(lines[len(lines)-1]) != bottom {
+		t.Fatalf("bad rounded border:\n%s", stripANSI(out))
+	}
+	ruler, ticks := stripANSI(lines[2]), stripANSI(lines[3])
+	for k := 1; k <= 8; k++ {
+		pos := 4 + k*10 // 1-based: 4-char prefix, then 10-column decades
+		if []rune(ruler)[pos-1] != rune('0'+k) || []rune(ticks)[pos-1] != '┬' {
+			t.Fatalf("ruler/tick mismatch at %d: %q / %q", pos, ruler, ticks)
+		}
+	}
+	if !strings.HasPrefix(stripANSI(lines[4]), "│  │A") {
+		t.Fatalf("text line=%q", stripANSI(lines[4]))
+	}
+	// 'A' punches rows 12 (index 0) and 1 (index 3) in column 1.
+	row12 := stripANSI(lines[5])
+	row11 := stripANSI(lines[6])
+	row1 := stripANSI(lines[8])
+	if !strings.HasPrefix(row12, "│12│"+cardHoleGlyph) || !strings.HasPrefix(row11, "│11│"+cardEmptyGlyph) || !strings.HasPrefix(row1, "│ 1│"+cardHoleGlyph) {
+		t.Fatalf("unexpected holes:\n%s", stripANSI(out))
+	}
+}
+
+func TestRenderGraphicCardWithSequence(t *testing.T) {
+	out := renderCard(strings.Repeat("X", 80), 1, false, true, cardGraphic)
+	lines := strings.Split(out, "\n")
+	if len(lines) != 5+len(cardRowLabels) {
+		t.Fatalf("got %d lines, want %d", len(lines), 5+len(cardRowLabels))
+	}
+	text := stripANSI(lines[3])
+	if !strings.HasPrefix(text, "│  │"+strings.Repeat("X", cardDataWidth)+"00000010") {
+		t.Fatalf("card text=%q", text)
+	}
+	// Sequence 00000010: row 0 punched at columns 1-78 and 80; row 1 at column 79.
+	row0 := stripANSI(lines[6])  // label " 0"
+	row1 := stripANSI(lines[7])  // label " 1"
+	row7 := stripANSI(lines[13]) // label " 7"
+	cells := func(row string) string { return string([]rune(row)[4:]) }
+	if got := cells(row0); got != strings.Repeat(cardHoleGlyph, 78)+cardEmptyGlyph+cardHoleGlyph+" │" {
+		t.Fatalf("row 0=%q", got)
+	}
+	if got := cells(row1); got != strings.Repeat(cardEmptyGlyph, 78)+cardHoleGlyph+cardEmptyGlyph+" │" {
+		t.Fatalf("row 1=%q", got)
+	}
+	if got := cells(row7); got != strings.Repeat(cardHoleGlyph, cardDataWidth)+strings.Repeat(cardEmptyGlyph, cardSeqWidth)+" │" {
+		t.Fatalf("row 7=%q", got)
+	}
+}
+
+func TestGraphicStyleEditorHelpAndPunch(t *testing.T) {
+	e := NewEditor()
+	e.card = true
+	e.cardStyle = cardGraphic
+	e.cardSeq = true
+	e.lines = []string{"A"}
+	e.dot = 1
+	_, msg, err := e.Exec("p")
+	if err != nil || !strings.Contains(msg, "╭") || !strings.Contains(msg, cardHoleGlyph) || !strings.Contains(msg, "00000010") {
+		t.Fatalf("card print missing graphical style: msg=%q err=%v", stripANSI(msg), err)
+	}
+	_, msg, err = e.Exec("help")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"Card display is on (-card=graphic)",
+		"Punch mode: -punch=off.",
+		"-card (ascii) or -card=graphic",
+		"-punch (ascii) or -punch=graphic",
+		cardHoleGlyph + " = punched (yellow), " + cardEmptyGlyph + " = unpunched (dim blue)",
+	} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("help missing %q", want)
+		}
+	}
+
+	// Punch style is independent of the listing card style.
+	e.card = false
+	e.punchStyle = cardGraphic
+	if _, _, err := e.Exec("0a"); err != nil {
+		t.Fatal(err)
+	}
+	cardOut := stripANSI(e.inputLine("A"))
+	if !strings.Contains(cardOut, "╭") || !strings.Contains(cardOut, cardHoleGlyph) || !strings.Contains(cardOut, "00000010") {
+		t.Fatalf("punch mode ignored graphical style:\n%s", cardOut)
+	}
+	e.endInput()
+	if _, msg, err := e.Exec("1p"); err != nil || msg != "A" {
+		t.Fatalf("plain listing: msg=%q err=%v", msg, err)
+	}
+
+	e.punchStyle = cardASCII
+	if _, _, err := e.Exec("1i"); err != nil {
+		t.Fatal(err)
+	}
+	asciiOut := stripANSI(e.inputLine("B"))
+	if !strings.Contains(asciiOut, "    B ") || !strings.Contains(asciiOut, "12  O") {
+		t.Fatalf("punch ascii style ignored:\n%s", asciiOut)
+	}
+	e.endInput()
+
+	e.punchStyle = cardOff
+	if _, _, err := e.Exec("1a"); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.inputLine("C"); got != "" {
+		t.Fatalf("punch off still printed: %q", got)
+	}
+	e.endInput()
 }
 
 func stripANSI(s string) string {
