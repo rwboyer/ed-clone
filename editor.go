@@ -352,9 +352,9 @@ func (e *Editor) cmdPrint(a addrRange, arg string, numbered bool) (bool, string,
 	return false, strings.Join(out, "\n"), nil
 }
 
-// cmdMove moves the current line down (j) or up (k) by one, like vim.
-// An explicit address (or range) sets the base line; movement is clamped
-// at the first and last line.
+// cmdMove moves the current line down (j) or up (k) by one, like vim,
+// and returns the formatted current line. An explicit address (or range)
+// sets the base line; movement is clamped at the first and last line.
 func (e *Editor) cmdMove(a addrRange, cmd byte) (bool, string, error) {
 	if e.lineCount() == 0 {
 		return false, "", fmt.Errorf("empty buffer")
@@ -379,7 +379,7 @@ func (e *Editor) cmdMove(a addrRange, cmd byte) (bool, string, error) {
 		}
 	}
 	e.dot = target
-	return false, "", nil
+	return false, e.formatLine(e.dot, e.lines[e.dot-1], false), nil
 }
 
 func (e *Editor) cmdDelete(a addrRange, arg string) (bool, string, error) {
@@ -734,8 +734,8 @@ func helpText(cardMode bool, cardS, punchS cardStyle, seq bool) string {
 		{"<addr>i", "enter input mode: insert before addressed line"},
 		{"<addr>c", "enter input mode: change addressed lines"},
 		{"<addr>d", "delete lines"},
-		{"j", "move down one line"},
-		{"k", "move up one line"},
+		{"j", "move down one line and print"},
+		{"k", "move up one line and print"},
 		{"<addr>s/old/new/[g]", "substitute (regexp) on addressed lines"},
 		{"/re/", "search forward from current line (wraps); print match"},
 		{"?re?", "search backward from current line (wraps); print match"},

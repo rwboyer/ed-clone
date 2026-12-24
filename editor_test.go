@@ -215,35 +215,40 @@ func TestMoveCommandsJK(t *testing.T) {
 	ed.lines = []string{"a", "b", "c"}
 	ed.dot = 1
 
-	if _, _, err := ed.Exec("j"); err != nil {
-		t.Fatal(err)
+	_, msg, err := ed.Exec("j")
+	if err != nil || msg != "b" {
+		t.Fatalf("j: msg=%q err=%v", msg, err)
 	}
 	if ed.dot != 2 {
 		t.Fatalf("j: dot=%d, want 2", ed.dot)
 	}
-	if _, _, err := ed.Exec("k"); err != nil {
-		t.Fatal(err)
+	_, msg, err = ed.Exec("k")
+	if err != nil || msg != "a" {
+		t.Fatalf("k: msg=%q err=%v", msg, err)
 	}
 	if ed.dot != 1 {
 		t.Fatalf("k: dot=%d, want 1", ed.dot)
 	}
 	ed.dot = 3
-	if _, _, err := ed.Exec("j"); err != nil {
-		t.Fatal(err)
+	_, msg, err = ed.Exec("j")
+	if err != nil || msg != "c" {
+		t.Fatalf("j at last line: msg=%q err=%v", msg, err)
 	}
 	if ed.dot != 3 {
 		t.Fatalf("j at last line: dot=%d, want 3", ed.dot)
 	}
 	ed.dot = 1
-	if _, _, err := ed.Exec("k"); err != nil {
-		t.Fatal(err)
+	_, msg, err = ed.Exec("k")
+	if err != nil || msg != "a" {
+		t.Fatalf("k at first line: msg=%q err=%v", msg, err)
 	}
 	if ed.dot != 1 {
 		t.Fatalf("k at first line: dot=%d, want 1", ed.dot)
 	}
 	ed.dot = 1
-	if _, _, err := ed.Exec("2j"); err != nil {
-		t.Fatal(err)
+	_, msg, err = ed.Exec("2j")
+	if err != nil || msg != "c" {
+		t.Fatalf("2j: msg=%q err=%v", msg, err)
 	}
 	if ed.dot != 3 {
 		t.Fatalf("2j: dot=%d, want 3", ed.dot)
@@ -255,7 +260,7 @@ func TestHelpMentionsMoveCommands(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"j", "move down one line", "k", "move up one line"} {
+	for _, want := range []string{"j", "move down one line and print", "k", "move up one line and print"} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("help missing %q", want)
 		}
