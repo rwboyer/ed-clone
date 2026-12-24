@@ -36,9 +36,26 @@ type Editor struct {
 	changeEnd    int      // for change: end of range to replace
 	pendingInput []string // collected lines
 
-	// quit guard
+	// display / search state
+	card        bool   // render printed lines as 80-column punched cards
+	cardSeq     bool   // reserve columns 73-80 for IBM 360 sequence numbers
+	punch       bool   // plain listings; print cards for lines entered or changed
+	lastPattern string // last regexp used by /, ?, or s
+
+	// quit guard / error reporting
 	quitWarned bool
-	lastErr    string
+	lastErr    string // hint for the most recent error (printed by main)
+	lastHint   string // remembered detail for h / ?
+}
+
+func (e *Editor) formatLine(n int, text string, numbered bool) string {
+	if e.card {
+		return renderCard(text, n, numbered, e.cardSeq)
+	}
+	if numbered {
+		return styleLineNum.Render(fmt.Sprintf("%d\t", n)) + text
+	}
+	return text
 }
 
 func NewEditor() *Editor {
@@ -87,28 +104,46 @@ func (e *Editor) writeFile(name string) (string, error) {
 }
 
 func (e *Editor) endInput() {
+	entered := e.pendingInput
 	switch e.inputKind {
 	case inputAppend:
-		e.insertAt(e.inputTarget, e.pendingInput)
+		e.insertAt(e.inputTarget, entered)
 	case inputInsert:
-		e.insertAt(e.inputTarget-1, e.pendingInput)
+		e.insertAt(e.inputTarget-1, entered)
 	case inputChange:
 		// delete range then insert at start-1
 		start := e.inputTarget
 		end := e.changeEnd
 		if len(e.lines) > 0 {
 			e.deleteRange(start, end)
-			e.insertAt(start-1, e.pendingInput)
+			e.insertAt(start-1, entered)
 		} else {
-			e.insertAt(0, e.pendingInput)
+			e.insertAt(0, entered)
 		}
 	}
 	e.pendingInput = nil
 	e.mode = modeCommand
 }
 
-func (e *Editor) inputLine(line string) {
+// pendingLineNumber is the buffer line number the most recently entered line
+// will have once the pending input is committed.
+func (e *Editor) pendingLineNumber() int {
+	n := len(e.pendingInput)
+	if e.inputKind == inputAppend {
+		return e.inputTarget + n
+	}
+	if len(e.lines) == 0 {
+		return n
+	}
+	return e.inputTarget - 1 + n
+}
+
+func (e *Editor) inputLine(line string) string {
 	e.pendingInput = append(e.pendingInput, line)
+	if !e.punch {
+		return ""
+	}
+	return renderCard(line, e.pendingLineNumber(), false, e.cardSeq)
 }
 
 func (e *Editor) insertAt(after int, lines []string) {
@@ -163,13 +198,21 @@ func (e *Editor) Exec(line string) (quit bool, msg string, err error) {
 			return false, "", fmt.Errorf("invalid address")
 		}
 		e.dot++
-		return false, e.lines[e.dot-1], nil
+		return false, e.formatLine(e.dot, e.lines[e.dot-1], false), nil
 	}
 
-	// help
+	// help / card display toggle (whole-word commands)
 	trimmed := strings.TrimSpace(line)
 	if trimmed == "help" {
-		return false, helpText(), nil
+		return false, helpText(e.card, e.cardSeq, e.punch), nil
+	}
+	if trimmed == "card" {
+		e.card = !e.card
+		state := "off"
+		if e.card {
+			state = "on"
+		}
+		return false, styleInfo.Render("card display " + state), nil
 	}
 
 	addr, rest, err := e.parseAddressRange(line)
@@ -186,11 +229,19 @@ func (e *Editor) Exec(line string) (quit bool, msg string, err error) {
 			return false, "", fmt.Errorf("invalid address")
 		}
 		e.dot = addr.end
-		return false, e.lines[e.dot-1], nil
+		return false, e.formatLine(e.dot, e.lines[e.dot-1], false), nil
 	}
 
 	cmd := rest[0]
 	arg := strings.TrimSpace(rest[1:])
+
+	// standard ed search commands: /re/, ?re?, and bare ? (last error)
+	if cmd == '/' || cmd == '?' {
+		if cmd == '?' && len(rest) == 1 {
+			return e.cmdHelp()
+		}
+		return e.cmdSearch(addr, rest)
+	}
 
 	switch cmd {
 	case 'p':
@@ -276,18 +327,12 @@ func (e *Editor) cmdPrint(a addrRange, arg string, numbered bool) (bool, string,
 	if err != nil {
 		return false, "", err
 	}
-	var b strings.Builder
+	out := make([]string, 0, a.end-a.start+1)
 	for i := a.start; i <= a.end; i++ {
-		if numbered {
-			b.WriteString(styleLineNum.Render(fmt.Sprintf("%d\t", i)))
-		}
-		b.WriteString(e.lines[i-1])
-		if i < a.end {
-			b.WriteString("\n")
-		}
+		out = append(out, e.formatLine(i, e.lines[i-1], numbered))
 	}
 	e.dot = a.end
-	return false, b.String(), nil
+	return false, strings.Join(out, "\n"), nil
 }
 
 func (e *Editor) cmdDelete(a addrRange, arg string) (bool, string, error) {
@@ -412,6 +457,7 @@ func (e *Editor) cmdQuit(arg string, force bool) (bool, string, error) {
 	if !force && e.dirty && !e.quitWarned {
 		e.quitWarned = true
 		e.lastErr = "buffer has unsaved changes (use q again or Q to force)"
+		e.lastHint = e.lastErr
 		return false, "", fmt.Errorf("warning: buffer modified")
 	}
 	return true, "", nil
@@ -428,6 +474,7 @@ func (e *Editor) cmdEdit(arg string) (bool, string, error) {
 	if e.dirty && !e.quitWarned {
 		e.quitWarned = true
 		e.lastErr = "buffer has unsaved changes (use e again or Q/q! equivalent not supported; use Q then e)"
+		e.lastHint = e.lastErr
 		return false, "", fmt.Errorf("warning: buffer modified")
 	}
 	// reset warning on confirmed edit
@@ -455,10 +502,84 @@ func (e *Editor) cmdLineNum(a addrRange) (bool, string, error) {
 }
 
 func (e *Editor) cmdHelp() (bool, string, error) {
-	if e.lastErr == "" {
+	if e.lastHint == "" {
 		return false, styleHint.Render("no recent error"), nil
 	}
-	return false, styleHint.Render(e.lastErr), nil
+	return false, styleHint.Render(e.lastHint), nil
+}
+
+func (e *Editor) cmdSearch(addr addrRange, rest string) (bool, string, error) {
+	delim := rest[0]
+	forward := delim == '/'
+	pat, trailing, ok := splitSearch(rest[1:], delim)
+	if !ok {
+		e.lastHint = "unterminated search pattern"
+		return false, "", fmt.Errorf("invalid search pattern")
+	}
+	if strings.TrimSpace(trailing) != "" {
+		e.lastHint = "unexpected text after search pattern"
+		return false, "", fmt.Errorf("invalid search pattern")
+	}
+	if pat == "" {
+		pat = e.lastPattern
+		if pat == "" {
+			e.lastHint = "no previous search pattern"
+			return false, "", fmt.Errorf("no previous pattern")
+		}
+	}
+	re, err := regexp.Compile(pat)
+	if err != nil {
+		e.lastErr = err.Error()
+		e.lastHint = err.Error()
+		return false, "", fmt.Errorf("invalid pattern")
+	}
+	e.lastPattern = pat
+
+	n := e.lineCount()
+	if n == 0 {
+		e.lastHint = "no match for /" + pat + "/"
+		return false, "", fmt.Errorf("no match")
+	}
+	start := e.dot
+	if addr.explicit && e.inRange(addr.end) {
+		start = addr.end
+	}
+	for k := 1; k <= n; k++ {
+		idx := start + k
+		if forward {
+			if idx > n {
+				idx -= n
+			}
+		} else {
+			idx = start - k
+			if idx < 1 {
+				idx += n
+			}
+		}
+		if re.MatchString(e.lines[idx-1]) {
+			e.dot = idx
+			return false, e.formatLine(idx, e.lines[idx-1], false), nil
+		}
+	}
+	e.lastHint = "no match for /" + pat + "/"
+	return false, "", fmt.Errorf("no match")
+}
+
+func splitSearch(s string, delim byte) (string, string, bool) {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) && (s[i+1] == delim || s[i+1] == '\\') {
+			b.WriteByte(s[i])
+			b.WriteByte(s[i+1])
+			i++
+			continue
+		}
+		if s[i] == delim {
+			return b.String(), s[i+1:], true
+		}
+		b.WriteByte(s[i])
+	}
+	return "", "", false
 }
 
 func (e *Editor) cmdSubst(a addrRange, rest string) (bool, string, error) {
@@ -489,13 +610,19 @@ func (e *Editor) cmdSubst(a addrRange, rest string) (bool, string, error) {
 	}
 	global := strings.Contains(flags, "g")
 	if pat == "" {
-		return false, "", fmt.Errorf("no previous pattern")
+		pat = e.lastPattern
+		if pat == "" {
+			e.lastHint = "no previous search pattern"
+			return false, "", fmt.Errorf("no previous pattern")
+		}
 	}
 	re, err := regexp.Compile(pat)
 	if err != nil {
 		e.lastErr = err.Error()
+		e.lastHint = err.Error()
 		return false, "", fmt.Errorf("invalid pattern")
 	}
+	e.lastPattern = pat
 	changed := 0
 	for i := a.start - 1; i <= a.end-1; i++ {
 		line := e.lines[i]
@@ -520,7 +647,7 @@ func (e *Editor) cmdSubst(a addrRange, rest string) (bool, string, error) {
 	}
 	e.dirty = true
 	e.quitWarned = false
-	return false, e.lines[e.dot-1], nil
+	return false, e.formatLine(e.dot, e.lines[e.dot-1], false), nil
 }
 
 func splitSubst(s string, delim byte) []string {
@@ -549,7 +676,7 @@ func splitSubst(s string, delim byte) []string {
 	return parts
 }
 
-func helpText() string {
+func helpText(cardMode, seq, punch bool) string {
 	var b strings.Builder
 	b.WriteString(styleHelpTitle.Render("edc - tiny ed clone") + "\n")
 	b.WriteString(styleHint.Render("Addresses: n  .  $  %  ,  a,b   (default: current line)") + "\n\n")
@@ -561,11 +688,16 @@ func helpText() string {
 		{"<addr>c", "enter input mode: change addressed lines"},
 		{"<addr>d", "delete lines"},
 		{"<addr>s/old/new/[g]", "substitute (regexp) on addressed lines"},
+		{"/re/", "search forward from current line (wraps); print match"},
+		{"?re?", "search backward from current line (wraps); print match"},
+		{"// / ??", "repeat last search pattern"},
+		{"?", "show last error detail"},
 		{"e <file>", "edit/load file"},
 		{"w [file]", "write buffer (or range) to file"},
 		{"wq [file]", "write and quit"},
 		{"q / Q", "quit (Q forces; q warns on unsaved changes)"},
 		{"=", "show current line number"},
+		{"card", "toggle IBM 80-column EBCDIC punched card display"},
 		{"h", "show last error detail"},
 		{"help", "show this help"},
 	}
@@ -573,5 +705,6 @@ func helpText() string {
 		b.WriteString("  " + styleHelpCmd.Render(fmt.Sprintf("%-22s", c.cmd)) + c.desc + "\n")
 	}
 	b.WriteString("\n" + styleHint.Render("Modes: command prompt ':' (cyan)  |  input prompt '>' (magenta). End input with a line containing only '.'"))
+	b.WriteString(cardHelp(cardMode, seq, punch))
 	return b.String()
 }

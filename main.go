@@ -2,20 +2,82 @@ package main
 
 import (
 	"bufio"
+	"flag"
 	"fmt"
+	"io"
 	"os"
+	"time"
+	"unicode/utf8"
 )
 
+type teletypeWriter struct {
+	w     io.Writer
+	delay time.Duration // per visible rune; ANSI escapes are written instantly
+}
+
+func (t *teletypeWriter) Write(p []byte) (int, error) {
+	if t.delay <= 0 {
+		return t.w.Write(p)
+	}
+	written := 0
+	for i := 0; i < len(p); {
+		// Lip Gloss ANSI CSI sequence: ESC '[' params/intermediates final(0x40-0x7e)
+		if p[i] == 0x1b && i+1 < len(p) && p[i+1] == '[' {
+			j := i + 2
+			for j < len(p) && (p[j] < 0x40 || p[j] > 0x7e) {
+				j++
+			}
+			if j < len(p) {
+				j++
+			}
+			n, err := t.w.Write(p[i:j])
+			written += n
+			if err != nil {
+				return written, err
+			}
+			i = j
+			continue
+		}
+		_, size := utf8.DecodeRune(p[i:])
+		time.Sleep(t.delay)
+		n, err := t.w.Write(p[i : i+size])
+		written += n
+		if err != nil {
+			return written, err
+		}
+		i += size
+	}
+	return written, nil
+}
+
 func main() {
+	baud := flag.Int("baud", 0, "simulate teletype output speed in baud (8N1); 300 = 30 chars/sec, 0 = instant")
+	teletype := flag.Bool("teletype", false, "shorthand for -baud 300")
+	seq := flag.Bool("seq", false, "put IBM 360 sequence numbers in card columns 73-80 (line x 10)")
+	punch := flag.Bool("punch", false, "punch mode: plain listings, punched card output after entering or changing lines")
+	flag.Parse()
+	if *teletype && *baud == 0 {
+		*baud = 300
+	}
+
+	// Plain os.Stdout unless throttling is requested.
+	var out io.Writer = os.Stdout
+	if *baud > 0 {
+		delay := time.Duration(float64(time.Second) * 10 / float64(*baud))
+		out = &teletypeWriter{w: os.Stdout, delay: delay}
+	}
+
 	ed := NewEditor()
-	if len(os.Args) > 1 {
-		name := os.Args[1]
+	ed.cardSeq = *seq
+	ed.punch = *punch
+	if flag.NArg() > 0 {
+		name := flag.Arg(0)
 		if err := ed.Load(name); err != nil {
 			// ed prints ? on missing file but starts with name set; mimic gently
 			fmt.Fprintln(os.Stderr, styleErr.Render("? "+err.Error()))
 			ed.filename = name
 		} else {
-			fmt.Fprintln(os.Stdout, styleInfo.Render(fmt.Sprintf("%dL read from %s", len(ed.lines), ed.filename)))
+			fmt.Fprintln(out, styleInfo.Render(fmt.Sprintf("%dL read from %s", len(ed.lines), ed.filename)))
 		}
 	}
 
@@ -28,7 +90,7 @@ func main() {
 		if ed.mode == modeInput {
 			prompt = styleInputPrompt.Render("> ")
 		}
-		fmt.Fprint(os.Stdout, prompt)
+		fmt.Fprint(out, prompt)
 
 		if !scanner.Scan() {
 			// EOF: in input mode, treat as end of input; in command mode, quit like q
@@ -36,7 +98,7 @@ func main() {
 				ed.endInput()
 				continue
 			}
-			fmt.Fprintln(os.Stdout)
+			fmt.Fprintln(out)
 			break
 		}
 		line := scanner.Text()
@@ -46,20 +108,22 @@ func main() {
 				ed.endInput()
 				continue
 			}
-			ed.inputLine(line)
+			if msg := ed.inputLine(line); msg != "" {
+				fmt.Fprintln(out, msg)
+			}
 			continue
 		}
 
 		quit, msg, err := ed.Exec(line)
 		if err != nil {
-			fmt.Fprintln(os.Stdout, styleErr.Render("? "+err.Error()))
+			fmt.Fprintln(out, styleErr.Render("? "+err.Error()))
 			if ed.lastErr != "" {
-				fmt.Fprintln(os.Stdout, styleHint.Render("  "+ed.lastErr))
+				fmt.Fprintln(out, styleHint.Render("  "+ed.lastErr))
 			}
 			continue
 		}
 		if msg != "" {
-			fmt.Fprintln(os.Stdout, msg)
+			fmt.Fprintln(out, msg)
 		}
 		if quit {
 			return

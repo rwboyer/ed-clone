@@ -29,5 +29,4 @@ C     ERROR MESSAGE FOR INVALID SIDES
       GO TO 10
 C
    99 STOP
-      END
-
+    EXIT
